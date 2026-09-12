@@ -463,3 +463,5 @@ highlight CursorLineNr term=bold cterm=bold ctermfg=012 gui=bold
 " vim-jsonのダブルクォート非表示機能を無効化
 set conceallevel=0
 let g:vim_json_syntax_conceal = 0
+
+autocmd FileType gitcommit setlocal textwidth=0
