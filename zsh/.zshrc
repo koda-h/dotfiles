@@ -11,7 +11,7 @@ if [[ -s "${ZDOTDIR:-$HOME}/.zprezto/init.zsh" ]]; then
 fi
 
 # Customize to your needs...
-PATH=/opt/homebrew/bin:$HOME/bin:$PATH
+PATH=/opt/homebrew/bin:$HOME/.local/bin:$HOME/bin:$PATH
 alias diff="colordiff -u"
 alias tf="terraform"
 
