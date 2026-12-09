@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Run awslogs and retry once after an AWS SSO login if needed."""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+
+SSO_ERRORS = (
+    b"botocore.exceptions.SSOTokenLoadError:",
+    b"botocore.exceptions.UnauthorizedSSOTokenError:",
+    b"botocore.exceptions.TokenRetrievalError: Error when retrieving token from sso:",
+)
+JAPAN_TIMEZONE = timezone(timedelta(hours=9))
+CLOCK_PATTERN = (
+    r"(?P<time>[0-9]{1,2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?)"
+    r"\s*(?P<zone>Z|UTC|GMT|[+-][0-9]{2}(?::?[0-9]{2})?)?"
+)
+CLOCK_TIME = re.compile(CLOCK_PATTERN, re.IGNORECASE)
+DATE_TIME = re.compile(
+    r"(?:"
+    r"(?P<year>[0-9]{4})(?P<separator>[-/]?)(?P<month>[0-9]{2})"
+    r"(?P=separator)(?P<day>[0-9]{2})"
+    r"|(?P<first>[0-9]{1,2})/(?P<second>[0-9]{1,2})/(?P<legacy_year>[0-9]{4})"
+    rf")(?:[Tt\s]+{CLOCK_PATTERN})?",
+    re.IGNORECASE,
+)
+
+
+def normalize_datetime(value, today=None):
+    stripped = value.strip()
+    match = DATE_TIME.fullmatch(stripped)
+    if not match:
+        clock_match = CLOCK_TIME.fullmatch(stripped)
+        if not clock_match:
+            return value
+        calendar_date = today or datetime.now(JAPAN_TIMEZONE).date()
+        zone = clock_match["zone"] or "+09:00"
+        return f"{calendar_date.isoformat()} {clock_match['time']}{zone}"
+
+    if match["year"]:
+        year, month, day = map(int, match.group("year", "month", "day"))
+    else:
+        month, day, year = map(int, match.group("first", "second", "legacy_year"))
+        # Follow awslogs/dateutil for year-last dates with an unambiguous day.
+        if month > 12:
+            month, day = day, month
+
+    try:
+        calendar_date = date(year, month, day)
+    except ValueError as error:
+        raise ValueError(f"{value!r}: {error}") from None
+    clock = match["time"] or "00:00:00"
+    zone = match["zone"] or "+09:00"
+    return f"{calendar_date.isoformat()} {clock}{zone}"
+
+
+def normalize_time_options(arguments):
+    if not arguments or arguments[0] not in ("get", "streams"):
+        return arguments
+
+    today = datetime.now(JAPAN_TIMEZONE).date()
+    normalized = [arguments[0]]
+    remaining = iter(arguments[1:])
+    for argument in remaining:
+        if argument == "--":
+            normalized.extend([argument, *remaining])
+            break
+
+        option, separator, value = argument.partition("=")
+        if argument.startswith(("-s", "-e")) and len(option) > 2:
+            option, separator, value = argument[:2], "", argument[2:]
+
+        # Match the short aliases and argparse's abbreviated long options.
+        if option in ("-s", "-e") or (
+            option.startswith(("--s", "--e"))
+            and ("--start".startswith(option) or "--end".startswith(option))
+        ):
+            if separator or value:
+                normalized.append(option + separator + normalize_datetime(value, today))
+            else:
+                normalized.append(option)
+                value = next(remaining, None)
+                if value is not None:
+                    normalized.append(normalize_datetime(value, today))
+        else:
+            normalized.append(argument)
+    return normalized
+
+
+def login_profile(arguments):
+    profile = os.environ.get("AWS_PROFILE", os.environ.get("AWS_DEFAULT_PROFILE"))
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            break
+        option, separator, value = argument.partition("=")
+        # awslogs uses argparse, which also accepts abbreviated long options.
+        if option.startswith("--p") and "--profile".startswith(option):
+            profile = value if separator else next(remaining, None)
+    return profile
+
+
+def run(command, **kwargs):
+    try:
+        status = subprocess.run(command, **kwargs).returncode
+    except OSError as error:
+        print(f"awslogs-sso: {command[0]}: {error.strerror}", file=sys.stderr)
+        return 127 if isinstance(error, FileNotFoundError) else 126
+    return 128 - status if status < 0 else status
+
+
+def find_awslogs():
+    wrapper = Path(__file__).resolve()
+    for directory in os.get_exec_path():
+        executable = shutil.which("awslogs", path=directory or os.curdir)
+        if executable and Path(executable).resolve() != wrapper:
+            return os.path.abspath(executable)
+    return None
+
+
+def main(arguments):
+    try:
+        normalized = normalize_time_options(arguments)
+    except ValueError as error:
+        print(f"awslogs-sso: invalid date {error}", file=sys.stderr)
+        return 2
+    executable = find_awslogs()
+    if executable is None:
+        print("awslogs-sso: awslogs executable not found on PATH", file=sys.stderr)
+        return 127
+    command = [executable, *normalized]
+    with tempfile.TemporaryFile() as diagnostics:
+        status = run(command, stderr=diagnostics)
+        diagnostics.seek(0)
+        if not status or not any(line.startswith(SSO_ERRORS) for line in diagnostics):
+            diagnostics.seek(0)
+            shutil.copyfileobj(diagnostics, sys.stderr.buffer)
+            return status
+
+        login = ["aws", "sso", "login"]
+        profile = login_profile(arguments)
+        if profile is not None:
+            login.extend(["--profile", profile])
+        print("awslogs-sso: AWS SSO session missing or expired. Logging in.", file=sys.stderr)
+        status = run(login, stdout=sys.stderr)
+        if status:
+            return status
+
+    return run(command)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
